@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Leitor de cartela</title>
+<style>
+:root{color-scheme:light dark;--bg:#fff;--tx:#1c1512;--ln:#d8ccc6;--red:#c4141c;--gold:#ffc21a}
+@media(prefers-color-scheme:dark){:root{--bg:#1d1614;--tx:#f7efea;--ln:#4a3b36}}
+body{margin:0;background:var(--bg);color:var(--tx);font:16px system-ui,sans-serif}
+main{max-width:460px;margin:auto;padding:12px calc(12px + env(safe-area-inset-right)) 40px}
+h1{font-size:22px;margin:4px 0 10px;color:var(--red)}
+#cam{position:relative;background:#000;border-radius:10px;overflow:hidden;aspect-ratio:3/4}
+video{width:100%;height:100%;object-fit:cover}
+#mira{position:absolute;left:15%;top:25%;width:70%;height:50%;border:3px solid var(--gold);box-shadow:0 0 0 999px #0008}
+button,select{font:inherit;padding:12px;border-radius:8px;border:1px solid var(--ln);background:var(--bg);color:var(--tx)}
+.lin{display:flex;gap:8px;margin:10px 0}.lin>*{flex:1}
+.pri{background:var(--red);color:#fff;border:0}
+#pct{font-size:64px;font-weight:800;text-align:center;line-height:1.1}
+#nums{display:grid;grid-template-columns:repeat(10,1fr);gap:4px}
+#nums button{padding:8px 0;font-size:13px}
+#nums .on{background:var(--tx);color:var(--bg)}
+#nums .on.top{background:var(--gold);color:#1c1512;font-weight:700}
+table{width:100%;border-collapse:collapse;text-align:center}td,th{border-bottom:1px solid var(--ln);padding:8px}
+textarea{width:100%;box-sizing:border-box;font:inherit;background:var(--bg);color:var(--tx)}
+small{display:block;margin:8px 0;opacity:.8}
+</style>
+</head>
+<body>
+<main>
+<h1>Leitor de cartela</h1>
+<div id="cam"><video playsinline muted></video><div id="mira"></div></div>
+<p id="st" role="status">Enquadre um jogo por vez dentro do retângulo.</p>
+<div class="lin"><button class="pri" id="ligar">Ligar câmera</button><button id="limpar">Ler de novo</button></div>
+<div id="pct">–</div>
+<small id="det">Os números lidos aparecem marcados abaixo. Toque para corrigir.</small>
+<div id="nums"></div>
+<div class="lin"><select id="jogo" aria-label="Jogo"></select><button class="pri" id="salvar">Guardar resultado</button></div>
+<table><thead><tr><th>Sorteio</th><th>Jogo A</th><th>Jogo B</th></tr></thead><tbody id="tab"></tbody></table>
+<details><summary>Meus 30 números</summary>
+<textarea id="lista" rows="4">01 03 04 05 06 11 12 13 16 17 20 22 24 25 26 28 32 33 35 37 40 41 43 44 45 46 47 52 55 60</textarea></details>
+<small>A porcentagem mostra quantos números do jogo estão na sua lista. Não é a chance de ganhar: toda cartela tem a mesma chance. Nenhuma foto é salva ou enviada.</small>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
+<script>
+const $=s=>document.querySelector(s),video=$('video'),pad=n=>String(n).padStart(2,'0');
+const canvas=document.createElement('canvas'),ctx=canvas.getContext('2d',{willReadFrequently:true});
+let sel=new Set(),votos={},lendo=false,worker,rodada=0;
+const res=Array(8).fill(null);
+const top30=()=>new Set(($('#lista').value.match(/\d+/g)||[]).map(Number).filter(n=>n>=1&&n<=60));
+
+function desenhar(){
+  const t=top30();
+  [...$('#nums').children].forEach((b,i)=>{
+    b.className=(sel.has(i+1)?'on ':'')+(t.has(i+1)?'top':'');
+    b.setAttribute('aria-pressed',sel.has(i+1));
+  });
+  const hit=[...sel].filter(n=>t.has(n)).length;
+  $('#pct').textContent=sel.size?Math.round(hit/sel.size*100)+'%':'–';
+  $('#det').textContent=sel.size?`${hit} de ${sel.size} números estão na sua lista. Toque para corrigir.`:'Os números lidos aparecem marcados abaixo. Toque para corrigir.';
+}
+for(let n=1;n<=60;n++){
+  const b=document.createElement('button');b.textContent=pad(n);
+  b.onclick=()=>{lendo=false;sel.has(n)?sel.delete(n):sel.add(n);desenhar()};
+  $('#nums').append(b);
+}
+for(let i=0;i<8;i++)$('#jogo').add(new Option(`${(i>>1)+1}º sorteio, jogo ${i%2?'B':'A'}`,i));
+function tabela(){
+  $('#tab').innerHTML=[0,1,2,3].map(r=>`<tr><th>${r+1}º</th>${[0,1].map(j=>`<td>${res[r*2+j]??'–'}</td>`).join('')}</tr>`).join('');
+}
+
+// recorta só a área da mira (considerando object-fit: cover) e deixa em preto e branco
+function capturar(){
+  const v=video.getBoundingClientRect(),m=$('#mira').getBoundingClientRect();
+  const e=Math.max(v.width/video.videoWidth,v.height/video.videoHeight);
+  const x=(m.left-v.left+(video.videoWidth*e-v.width)/2)/e,y=(m.top-v.top+(video.videoHeight*e-v.height)/2)/e;
+  canvas.width=1000;canvas.height=Math.round(1000*m.height/m.width);
+  ctx.drawImage(video,x,y,m.width/e,m.height/e,0,0,canvas.width,canvas.height);
+  const img=ctx.getImageData(0,0,canvas.width,canvas.height),d=img.data,h=Array(256).fill(0),g=[];
+  let soma=0;
+  for(let i=0;i<d.length;i+=4){const c=(d[i]*3+d[i+1]*6+d[i+2])/10|0;g.push(c);h[c]++;soma+=c}
+  let w=0,s=0,melhor=0,corte=128;
+  for(let i=0;i<256;i++){
+    w+=h[i];s+=i*h[i];
+    if(!w||w===g.length)continue;
+    const v2=w*(g.length-w)*(s/w-(soma-s)/(g.length-w))**2;
+    if(v2>melhor){melhor=v2;corte=i}
+  }
+  g.forEach((c,i)=>d[i*4]=d[i*4+1]=d[i*4+2]=c>corte?255:0);
+  ctx.putImageData(img,0,0);
+}
+
+async function ler(){
+  const id=rodada;
+  while(lendo&&id===rodada){
+    capturar();
+    const {data}=await worker.recognize(canvas);
+    if(!lendo||id!==rodada)break;
+    const achados=new Set((data.text.match(/\d+/g)||[]).filter(s=>s.length%2===0)
+      .flatMap(s=>s.match(/\d\d/g)).map(Number).filter(n=>n>=1&&n<=60));
+    achados.forEach(n=>votos[n]=(votos[n]||0)+1);
+    // só aceita número visto em pelo menos 2 quadros
+    sel=new Set(Object.keys(votos).filter(n=>votos[n]>=2).sort((a,b)=>votos[b]-votos[a]).slice(0,20).map(Number));
+    desenhar();
+    $('#st').textContent=`Lendo… ${sel.size} de 20 números`;
+    if(sel.size===20){lendo=false;$('#st').textContent='Leitura completa. Confira os números e guarde.';navigator.vibrate?.(150)}
+    await new Promise(r=>setTimeout(r,150));
+  }
+  canvas.width=canvas.height=0;
+}
+function reiniciar(){
+  rodada++;sel=new Set();votos={};desenhar();
+  lendo=!!(worker&&video.srcObject);
+  if(lendo){$('#st').textContent='Lendo…';ler()}
+}
+$('#ligar').onclick=async()=>{
+  const b=$('#ligar');b.disabled=true;$('#st').textContent='Preparando câmera e leitor…';
+  try{
+    video.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:{ideal:1920}},audio:false});
+    await video.play();
+    worker=await Tesseract.createWorker('eng');
+    await worker.setParameters({tessedit_char_whitelist:'0123456789',tessedit_pageseg_mode:'6'});
+    b.textContent='Câmera ligada';reiniciar();
+  }catch(e){
+    b.disabled=false;
+    $('#st').textContent='Não foi possível iniciar. Abra por um endereço https, permita a câmera e verifique a internet.';
+  }
+};
+$('#limpar').onclick=reiniciar;
+$('#salvar').onclick=()=>{
+  if(sel.size!==20){$('#st').textContent=`Marque exatamente 20 números antes de guardar (há ${sel.size}).`;return}
+  const i=+$('#jogo').value;
+  res[i]=$('#pct').textContent;tabela();
+  $('#jogo').value=(i+1)%8;reiniciar();
+};
+$('#lista').oninput=desenhar;
+desenhar();tabela();
+</script>
+</body>
+</html>
